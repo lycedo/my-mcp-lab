@@ -39,7 +39,7 @@ class Game:
     appid: int
     name: str
     tags: dict[int, float]  # 장르 번호와 대표성. 가장 대표적인 장르가 1.0
-    players: list[int]  # 1 멀티, 2 싱글, 9 협동
+    players: list[int]  # 스팀이 공식으로 표시한 인원 정보. 2 싱글, 1 멀티, 9 협동
     free: bool
     price: int | None  # 지금 가격(원). 살 수 없는 게임은 None
     original_price: int | None  # 할인 전 가격(원)

@@ -3,3 +3,4 @@ __pycache__/
 *.db
 .env
 .mcp.json
+history.json
