@@ -1,10 +1,10 @@
 """스팀 게임 추천 MCP 서버. 내 게임 취향을 저장해 두고, 스팀에서 취향에 맞는 게임을 찾아 준다."""
 
-import json
 import re
 import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
 from typing import Literal
@@ -26,7 +26,7 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS preferences"
-        " (kind TEXT, id INTEGER, name TEXT, tags TEXT DEFAULT '[]', PRIMARY KEY (kind, id))"
+        " (kind TEXT, id INTEGER, name TEXT, PRIMARY KEY (kind, id))"
     )
     return conn
 
@@ -62,7 +62,7 @@ def find_tag(word: str) -> tuple[int, str] | str:
 def find_game(word: str) -> steam.Game | str:
     """게임 이름으로 스팀 게임을 찾는다. 엉뚱한 게임이면 저장하지 않도록 이름이 비슷한지 확인한다."""
     key = plain(word)
-    games = steam.search(term=word)[:10] if key else []
+    games = steam.search_name(word) if key else []
     for game in games:
         if plain(game.name) == key:
             return game
@@ -84,14 +84,14 @@ def save_preference(
     """사용자의 스팀 게임 취향을 저장한다. 좋아하는 게임, 좋아하거나 싫어하는 장르, 예산을 말하면 쓴다.
 
     말한 것만 넣고 나머지는 비워 둔다. 이미 저장된 취향은 그대로 남는다.
-    liked_games: 스팀의 영어 공식 이름으로 바꿔 넣는다. 예: 스타듀밸리 → "Stardew Valley"
+    liked_games: 스팀의 공식 이름으로 넣는다. 대부분 영어다. 예: 스타듀밸리 → "Stardew Valley"
     liked_genres, disliked_genres: 한국어 스팀 태그 한 낱말씩. 예: ["RPG", "공포", "농장 시뮬레이션"]
     max_price: 원 단위 최대 예산. 2만 원이면 20000, 예산 제한을 없애려면 0.
     remove: 취향에서 지울 게임이나 장르 이름. 저장된 이름 그대로 넣는다.
     결과의 "저장 못 함"에 내용이 있으면 이름을 바꿔 한 번 더 시도하고, 그래도 안 되면 사용자에게 알린다.
     """
     failed: list[str] = []
-    rows: list[tuple[str, int, str, str]] = []
+    rows: list[tuple[str, int, str]] = []
 
     # 1. 이름을 스팀의 번호로 바꾼다
     try:
@@ -100,14 +100,14 @@ def save_preference(
             if isinstance(game, str):
                 failed.append(game)
             else:
-                rows.append(("liked_game", game.appid, game.name, json.dumps(game.tags)))
+                rows.append(("liked_game", game.appid, game.name))
         for kind, words in (("liked_tag", liked_genres), ("disliked_tag", disliked_genres)):
             for word in words or []:
                 tag = find_tag(word)
                 if isinstance(tag, str):
                     failed.append(tag)
                 else:
-                    rows.append((kind, tag[0], tag[1], "[]"))
+                    rows.append((kind, tag[0], tag[1]))
     except steam.SteamError as error:
         return {"오류": str(error), "안내": "아무것도 저장하지 않음. 잠시 뒤 다시 시도."}
 
@@ -120,18 +120,53 @@ def save_preference(
             conn.executemany("DELETE FROM preferences WHERE kind = ? AND id = ?", matched)
             if not matched:
                 failed.append(f"'{word}'은(는) 저장된 취향에 없어서 지우지 못함.")
-        for kind, id_, name, tags in rows:
+        for kind, id_, name in rows:
             # 싫어하던 장르가 좋아졌다면(또는 반대라면) 예전 것은 지운다
             opposite = {"liked_tag": "disliked_tag", "disliked_tag": "liked_tag"}.get(kind)
             conn.execute("DELETE FROM preferences WHERE kind = ? AND id = ?", (opposite, id_))
-            conn.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?, ?, ?)", (kind, id_, name, tags))
+            conn.execute("INSERT OR REPLACE INTO preferences (kind, id, name) VALUES (?, ?, ?)", (kind, id_, name))
         if max_price is not None:
             conn.execute("DELETE FROM preferences WHERE kind = 'max_price'")
             if max_price > 0:
-                conn.execute("INSERT INTO preferences VALUES ('max_price', ?, '', '[]')", (max_price,))
+                conn.execute("INSERT INTO preferences (kind, id, name) VALUES ('max_price', ?, '')", (max_price,))
     result = {"저장된 취향": read_preferences(conn), "저장 못 함": failed}
     conn.close()
     return result
+
+
+def taste_profile(liked_games: list[int], liked_tags: list[int], disliked: set[int]) -> dict[int, float]:
+    """좋아하는 게임과 장르로 취향 프로필을 만든다. 예: {농장 시뮬레이션: 1.0, 픽셀 그래픽: 0.9, ...}"""
+    profile: Counter[int] = Counter()
+    # 좋아하는 게임들의 장르 점수를 평균 낸다. 여러 게임에 겹치는 장르일수록 높아진다
+    for tags in steam.game_tags(liked_games):
+        for tag, weight in tags.items():
+            if tag not in COMMON_TAGS:
+                profile[tag] += weight / len(liked_games)
+    # 직접 말한 장르는 가장 대표적인 장르만큼 더한다
+    for tag in liked_tags:
+        profile[tag] += 1.0
+    for tag in disliked:
+        profile.pop(tag, None)
+    return dict(profile)
+
+
+def match_rate(game: steam.Game, profile: dict[int, float]) -> int:
+    """게임이 취향 프로필을 얼마나 채우는지 0~100으로 계산한다."""
+    if not profile:
+        return 0
+    return round(100 * sum(profile[tag] * game.tags.get(tag, 0) for tag in profile) / sum(profile.values()))
+
+
+def quality(game: steam.Game) -> float:
+    """평가 수까지 생각한 평가 점수. 평가가 몇 개뿐이면 비율이 높아도 70점에 가깝게 본다."""
+    return (game.positive * game.reviews + 70 * 200) / (game.reviews + 200)
+
+
+def plays(game: steam.Game, players: str | None) -> bool:
+    """원하는 인원에 맞는 게임인지 본다. single은 멀티가 없는 게임만 맞는 것으로 친다."""
+    if players == "single":
+        return 2 in game.players and 1 not in game.players
+    return players is None or {"multi": 1, "coop": 9}[players] in game.players
 
 
 @server.tool()
@@ -148,104 +183,65 @@ def find_games(
     저장된 취향이 없어도 쓴다. 그때는 인기 게임을 평가 좋은 순서로 찾아 주니, 취향을 되묻지 말고 바로 추천한다.
     kind: 할인이나 세일을 말하면 "sale", 무료 게임을 말하면 "free", 그냥 추천해 달라고 하면 "all"(할인하지 않는 게임도 포함).
     players: 혼자 할 게임이면 "single", 여럿이 할 게임이면 "multi", 친구와 힘을 합치는 게임이면 "coop". 말하지 않으면 비운다.
-        "single"은 멀티 위주 게임을 뺀 결과이고, "multi"와 "coop"에는 혼자서도 할 수 있는 게임이 섞여 있다.
+        "single"은 멀티가 없는 게임만 찾고, "multi"와 "coop"에는 혼자서도 할 수 있는 게임이 섞여 있다.
     genres: 이번에만 특정 장르를 보고 싶을 때 넣는다. 예: ["공포"]. 인원은 여기 말고 players에 넣는다. 비우면 저장된 취향으로 찾는다.
     max_price: 이번에만 쓸 원 단위 예산. 비우면 저장된 예산을 쓴다.
-    결과는 취향에 많이 맞는 순서다. 결과에 있는 게임만 추천하고, 가격과 할인율은 바꾸지 않고 그대로 전한다.
+    결과는 추천할 만한 순서다. 결과에 있는 게임만 추천하고, 가격과 할인율은 바꾸지 않고 그대로 전한다.
     """
     conn = connect()
     preferences = read_preferences(conn)
-    rows = conn.execute("SELECT kind, id, tags FROM preferences").fetchall()
+    rows = conn.execute("SELECT kind, id FROM preferences").fetchall()
     conn.close()
 
-    disliked = {id_ for saved, id_, _ in rows if saved == "disliked_tag"}
-    owned = {id_ for saved, id_, _ in rows if saved == "liked_game"}
+    liked_games = [id_ for saved, id_ in rows if saved == "liked_game"]
+    liked_tags = [id_ for saved, id_ in rows if saved == "liked_tag"]
+    disliked = {id_ for saved, id_ in rows if saved == "disliked_tag"}
     budget = max_price or preferences["최대 예산(원)"]
     failed: list[str] = []
 
     try:
-        # 1. 장르마다 점수를 매긴다. 직접 말한 장르는 3점, 좋아하는 게임에 붙은 장르는 1점씩
-        weights: Counter[int] = Counter()
+        # 1. 취향 프로필을 만든다. 이번에만 볼 장르를 말했으면 그 장르만 본다
         if genres:
-            for word in genres:
-                tag = find_tag(word)
-                if isinstance(tag, str):
-                    failed.append(tag)
-                else:
-                    weights[tag[0]] = 3
-            if not weights:
+            wanted = [find_tag(word) for word in genres]
+            failed = [tag for tag in wanted if isinstance(tag, str)]
+            profile = {tag[0]: 1.0 for tag in wanted if not isinstance(tag, str)}
+            if not profile:
                 return {"안내": "장르 이름을 바꿔 다시 시도.", "못 찾은 장르": failed}
-            disliked -= set(weights)
+            disliked -= set(profile)
         else:
-            for saved, id_, game_tags in rows:
-                if saved == "liked_tag":
-                    weights[id_] += 3
-                elif saved == "liked_game":
-                    weights.update(set(json.loads(game_tags)) - COMMON_TAGS)
-            for tag_id in disliked:
-                weights.pop(tag_id, None)
+            profile = taste_profile(liked_games, liked_tags, disliked)
 
-        # 2. 점수가 높은 장르 5개로 게임을 검색한다. 좋아하는 장르를 모르면 장르 없이 인기 게임을 찾는다
-        tags = [tag_id for tag_id, _ in weights.most_common(5)] or [None]
-        searches = [(tag_id, kind == "free") for tag_id in tags]
-        if kind == "all" and budget:
-            searches.append((tags[0], True))  # 예산을 정하면 스팀이 무료 게임을 빼므로 따로 찾는다
+        # 2. 취향에서 비중이 큰 장르 5개마다 인기 게임을 모은다. 취향을 모르면 전체 인기 게임을 모은다
+        tags = sorted(profile, key=profile.get, reverse=True)[:5] or [None]
         with ThreadPoolExecutor(max_workers=3) as pool:
-            results = pool.map(
-                lambda search: steam.search(
-                    on_sale=kind == "sale",
-                    tag=search[0],
-                    without=disliked,
-                    max_price=budget,
-                    only_free=search[1],
-                    players=players,
-                ),
-                searches,
-            )
-            found: dict[int, steam.Game] = {}
-            matched: dict[int, set[int]] = {}
-            for (tag_id, _), games in zip(searches, results):
-                for game in games:
-                    found[game.appid] = game
-                    # 검색 결과에는 태그가 7개까지만 나오므로, 검색에 쓴 태그도 맞은 것으로 친다
-                    matched.setdefault(game.appid, set(game.tags) & set(weights)).update({tag_id} - {None})
+            lists = pool.map(lambda tag: steam.popular_games(tag, kind), tags)
+            found = {game.appid: game for games in lists for game in games}
         names = steam.tag_names()
     except steam.SteamError as error:
         return {"오류": str(error), "안내": "스팀에서 게임 정보를 못 받음. 잠시 뒤 다시 시도."}
 
-    # 3. 출시 전 게임, 이미 좋아하는 게임, 예산을 넘는 게임, 싫어하는 장르를 빼고 점수순으로 줄 세운다
+    # 3. 조건에 맞지 않는 게임을 뺀다
     picks = [
         game
         for game in found.values()
-        if (game.free or game.price > 0)
-        and (kind != "sale" or game.discount > 0)
-        and (kind != "free" or game.free)
-        and game.appid not in owned
+        if (game.free or game.price)
+        and (not budget or game.free or game.price <= budget)
+        and plays(game, players)
+        and game.appid not in liked_games
         and not disliked & set(game.tags)
-        and (not budget or game.price <= budget)
+        and not game.adult_only
     ]
-    picks.sort(
-        key=lambda game: (sum(weights[tag] for tag in matched[game.appid]), game.positive or 0, game.discount),
-        reverse=True,
-    )
+
+    # 4. 취향 일치도 70%, 평가 점수 30%로 순서를 정한다. 취향을 모르면 평가 점수만 본다
+    def score(game: steam.Game) -> float:
+        return 0.7 * match_rate(game, profile) + 0.3 * quality(game) if profile else quality(game)
+
+    picks.sort(key=score, reverse=True)
     result = {
         "저장된 취향": preferences,
-        "게임": [
-            {
-                "이름": game.name,
-                "가격(원)": "무료" if game.free else game.price,
-                "정가(원)": game.original_price,
-                "할인율(%)": game.discount,
-                "평가": game.review,
-                "취향과 맞는 장르": [
-                    names[tag] for tag in sorted(matched[game.appid], key=lambda t: -weights[t]) if tag in names
-                ],
-                "주소": f"https://store.steampowered.com/app/{game.appid}",
-            }
-            for game in picks[: max(1, min(count, 20))]
-        ],
+        "게임": [describe(game, profile, names) for game in picks[: max(1, min(count, 20))]],
     }
-    if not weights:
+    if not profile:
         result["안내"] = (
             "좋아하는 게임이나 장르가 저장되어 있지 않아 인기 게임을 평가 좋은 순서로 찾음. "
             "이 중에서 바로 추천하고, 취향을 알려 주면 더 잘 맞게 찾을 수 있다고 덧붙인다."
@@ -253,6 +249,27 @@ def find_games(
     if failed:
         result["못 찾은 장르"] = failed
     return result
+
+
+def describe(game: steam.Game, profile: dict[int, float], names: dict[int, str]) -> dict:
+    """게임 정보를 AI가 읽기 쉬운 모양으로 바꾼다."""
+    info = {
+        "이름": game.name,
+        "가격(원)": "무료" if game.free else game.price,
+        "평가": f"{game.review_label} ({game.positive}%, {game.reviews:,}개)",
+        "한국어 지원": game.korean,
+        "주소": f"https://store.steampowered.com/app/{game.appid}",
+    }
+    if game.discount and not game.free:
+        info["정가(원)"] = game.original_price
+        info["할인율(%)"] = game.discount
+        if game.discount_end:
+            info["할인 종료"] = datetime.fromtimestamp(game.discount_end).strftime("%Y-%m-%d %H:%M")
+    if profile:
+        shared = sorted(set(game.tags) & set(profile), key=lambda tag: profile[tag] * game.tags[tag], reverse=True)
+        info["취향 일치도(%)"] = match_rate(game, profile)
+        info["취향과 맞는 장르"] = [names[tag] for tag in shared[:5] if tag in names]
+    return info
 
 
 if __name__ == "__main__":
