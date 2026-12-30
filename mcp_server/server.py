@@ -34,7 +34,7 @@ server = MCPServer("steam-deals")
 
 
 def connect() -> sqlite3.Connection:
-    """취향 파일을 연다. kind는 liked_game, liked_tag, disliked_tag, players, max_price 중 하나다."""
+    """취향 파일을 연다. kind는 liked_game, excluded_game, liked_tag, disliked_tag, players, max_price 중 하나다."""
     conn = sqlite3.connect(DB)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS preferences"
@@ -67,6 +67,7 @@ def read_preferences(conn: sqlite3.Connection) -> dict:
     rows = conn.execute("SELECT kind, id, name FROM preferences ORDER BY rowid").fetchall()
     return {
         "좋아하는 게임": [name for kind, _, name in rows if kind == "liked_game"],
+        "추천에서 뺄 게임": [name for kind, _, name in rows if kind == "excluded_game"],
         "좋아하는 장르": [name for kind, _, name in rows if kind == "liked_tag"],
         "싫어하는 장르": [name for kind, _, name in rows if kind == "disliked_tag"],
         "인원": next((name for kind, _, name in rows if kind == "players"), None),
@@ -125,6 +126,7 @@ def find_game(word: str) -> steam.Game | str:
 @server.tool()
 def save_preference(
     liked_games: list[str] | None = None,
+    exclude_games: list[str] | None = None,
     liked_genres: list[str] | None = None,
     disliked_genres: list[str] | None = None,
     players: Literal["single", "multi", "coop", "any"] | None = None,
@@ -134,15 +136,19 @@ def save_preference(
     """사용자의 스팀 게임 취향을 저장한다. 좋아하는 게임, 좋아하거나 싫어하는 장르, 예산을 말하면 쓴다.
     사고 싶거나 나중에 하고 싶은 게임은 취향이 아니므로 wishlist에 넣는다.
 
-    "좋아해", "싫어해", "앞으로는"처럼 취향을 직접 말했을 때만 쓴다. "농장 게임 추천해 줘", "만 원 이하로 찾아 줘"는
+    이미 해 봤거나 관심 없는 게임을 추천에서 빼 달라고 할 때도 쓴다.
+    "좋아해", "싫어해", "해 봤어", "앞으로는"처럼 취향을 직접 말했을 때만 쓴다. "농장 게임 추천해 줘", "만 원 이하로 찾아 줘"는
     이번에만 찾는 조건이므로 저장하지 않고 find_games에만 넣는다.
     말한 것만 넣고 나머지는 비워 둔다. 이미 저장된 취향은 그대로 남는다.
     liked_games: 스팀의 공식 이름으로 넣는다. 대부분 영어다. 예: 스타듀밸리 → "Stardew Valley"
+    exclude_games: 해 봤거나, 별로였거나, 관심 없거나, 그만 추천하라고 한 게임. 앞으로 추천에 나오지 않는다.
+        해 봤는데 재미있었다고 하면 여기 말고 liked_games에 넣는다. 좋아하는 게임도 추천에서는 빠진다.
+        앞에서 추천한 게임이면 상점 주소를 넣는다. 예: "https://store.steampowered.com/app/620"
     liked_genres, disliked_genres: 한국어 스팀 태그 한 낱말씩. 예: ["RPG", "공포", "농장 시뮬레이션"]
         싱글, 멀티, 협동은 장르가 아니므로 players에 넣는다.
     players: 혼자 하는 게임이 좋으면 "single", 여럿이 하는 게임이 좋으면 "multi", 협동이 좋으면 "coop", 상관없어졌으면 "any".
     max_price: 원 단위 최대 예산. 2만 원이면 20000, 예산 제한을 없애려면 0.
-    remove: 취향에서 지울 게임이나 장르 이름. 저장된 이름 그대로 넣는다.
+    remove: 취향에서 지울 게임이나 장르 이름. 저장된 이름 그대로 넣는다. 뺀 게임을 다시 추천받고 싶다고 할 때도 쓴다.
     결과의 "저장 못 함"에 내용이 있으면 이름을 바꿔 한 번 더 시도하고, 그래도 안 되면 사용자에게 알린다.
     """
     failed: list[str] = []
@@ -150,12 +156,13 @@ def save_preference(
 
     # 1. 이름을 스팀의 번호로 바꾼다
     try:
-        for word in liked_games or []:
-            game = find_game(word)
-            if isinstance(game, str):
-                failed.append(game)
-            else:
-                rows.append(("liked_game", game.appid, game.name))
+        for kind, words in (("liked_game", liked_games), ("excluded_game", exclude_games)):
+            for word in words or []:
+                game = find_game(word)
+                if isinstance(game, str):
+                    failed.append(game)
+                else:
+                    rows.append((kind, game.appid, game.name))
         for kind, words in (("liked_tag", liked_genres), ("disliked_tag", disliked_genres)):
             for word in words or []:
                 tag = find_tag(word)
@@ -178,14 +185,21 @@ def save_preference(
             matched = [
                 (kind, id_)
                 for kind, id_, name in saved
-                if plain(name) == plain(word) or (kind == "players" and plain(word).startswith(plain(name)))
+                if plain(name) == plain(word)
+                or (kind == "players" and plain(word).startswith(plain(name)))
+                or (kind in ("liked_game", "excluded_game") and id_ == appid_in(word))
             ]
             conn.executemany("DELETE FROM preferences WHERE kind = ? AND id = ?", matched)
             if not matched:
                 failed.append(f"'{word}'은(는) 저장된 취향에 없어서 지우지 못함.")
         for kind, id_, name in rows:
-            # 싫어하던 장르가 좋아졌다면(또는 반대라면) 예전 것은 지운다
-            opposite = {"liked_tag": "disliked_tag", "disliked_tag": "liked_tag"}.get(kind)
+            # 싫어하던 장르가 좋아졌다면(또는 반대라면) 예전 것은 지운다. 게임도 마찬가지다
+            opposite = {
+                "liked_tag": "disliked_tag",
+                "disliked_tag": "liked_tag",
+                "liked_game": "excluded_game",
+                "excluded_game": "liked_game",
+            }[kind]
             conn.execute("DELETE FROM preferences WHERE kind = ? AND id = ?", (opposite, id_))
             conn.execute("INSERT OR REPLACE INTO preferences (kind, id, name) VALUES (?, ?, ?)", (kind, id_, name))
         if players:
@@ -260,6 +274,7 @@ def find_games(
     max_price: 이번에만 쓸 원 단위 예산. 비우면 저장된 예산을 쓴다.
     count: 찾을 개수. 사용자가 개수를 말했을 때만 넣는다. 최대 20.
     skip: 더 보여 달라고 하면 같은 조건에서 이미 보여 준 게임 수를 넣는다. 그다음 순위부터 찾는다.
+        보여 준 뒤에 취향으로 저장해서 빠진 게임은 세지 않는다. 예: 3개를 보여 주고 그중 2개를 뺐으면 1
     결과는 추천할 만한 순서다. 멀티나 협동이 되는지는 결과의 "인원"만 보고 말한다. 결과에 있는 게임만 추천하고, 가격과 할인율은 바꾸지 않고 그대로 전한다.
     """
     conn = connect()
@@ -271,6 +286,7 @@ def find_games(
     liked_games = [id_ for saved, id_ in rows if saved == "liked_game"]
     liked_tags = [id_ for saved, id_ in rows if saved == "liked_tag"]
     disliked = {id_ for saved, id_ in rows if saved == "disliked_tag"}
+    known = {id_ for saved, id_ in rows if saved in ("liked_game", "excluded_game")}  # 추천할 필요가 없는 게임
     budget = max_price or preferences["최대 예산(원)"]
     failed: list[str] = []
 
@@ -308,7 +324,7 @@ def find_games(
         if (game.free or game.price)
         and (not budget or game.free or game.price <= budget)
         and plays(game, players)
-        and game.appid not in liked_games
+        and game.appid not in known
         and not disliked & set(game.tags)
         and not game.adult_only
     ]
