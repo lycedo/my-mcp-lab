@@ -429,7 +429,7 @@ def describe(
         "평가": f"{game.review_label} ({game.positive}%, 리뷰 {game.reviews:,}개)",
         "태그": [names[tag] for tag in top_tags if tag in names][:5],
         "인원": [name for mode, name in PLAYERS.items() if (2 in game.players if mode == "single" else plays(game, mode))],
-        "한국어 지원": game.korean,
+        "한국어": "지원" if game.korean else "미지원",
         "주소": f"https://store.steampowered.com/app/{game.appid}",
     }
     if game.discount and not game.free:

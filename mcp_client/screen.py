@@ -46,7 +46,7 @@ def wrap(line: str, limit: int) -> list[str]:
 def show(text: str) -> str:
     """정리한 답에 줄바꿈과 색을 넣는다. 게임 이름은 하늘색, 가격은 노란색, 주소는 회색이다.
 
-    평가는 긍정적이면 초록색, 복합적이면 어두운 노란색, 부정적이면 빨간색이다.
+    평가는 긍정적이면 초록색, 복합적이면 어두운 노란색, 부정적이면 빨간색이다. 한국어 미지원도 빨간색이다.
     """
     limit = min(shutil.get_terminal_size().columns - 1, 90)
     result: list[str] = []
@@ -63,10 +63,13 @@ def show(text: str) -> str:
             color = PRICE
         elif review := re.match(r"\s+.*(긍정적|복합적|부정적) \(\d+%", line):
             color = {"긍정적": GOOD, "복합적": MIXED, "부정적": BAD}[review.group(1)]
-        elif line.strip().startswith("태그:"):
+        elif line.strip().startswith(("태그:", "인원:")):
             color = TAGS
         else:
             color = ""
-        result += [paint(part, color) if color else part for part in wrap(line, limit)]
+        for part in wrap(line, limit):
+            head, missing, tail = part.partition("한국어: 미지원")
+            pieces = ((head, color), (missing, BAD), (tail, color))
+            result.append("".join(paint(piece, hue) if piece and hue else piece for piece, hue in pieces))
         after_name = is_name
     return "\n".join(result)
