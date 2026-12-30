@@ -11,6 +11,7 @@ if COLOR and os.name == "nt":
     os.system("")  # cmd에서 색이 나오게 켠다
 
 NAME, PRICE, DIM = "1;96", "93", "90"  # 굵은 하늘색, 노란색, 회색
+GOOD, MIXED, BAD, TAGS = "92", "33", "91", "35"  # 초록색, 어두운 노란색, 빨간색, 보라색
 
 
 def paint(text: str, color: str) -> str:
@@ -21,7 +22,7 @@ def tidy(text: str) -> str:
     """검은 창에서는 기호 그대로 보이는 마크다운을 없앤다."""
     text = re.sub(r"[ \t]*\[[^\]\n]*\]\((https?://[^)\s]+)\)", r"\n   \1", text)  # [글자](주소) → 다음 줄에 주소
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)  # **굵게** → 굵게
-    text = re.sub(r"^#+[ \t]*", "", text, flags=re.MULTILINE)  # 제목 표시
+    text = re.sub(r"^#+[ \t]+", "", text, flags=re.MULTILINE)  # 제목 표시
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -43,7 +44,10 @@ def wrap(line: str, limit: int) -> list[str]:
 
 
 def show(text: str) -> str:
-    """정리한 답에 줄바꿈과 색을 넣는다. 게임 이름은 하늘색, 가격은 노란색, 주소는 회색이다."""
+    """정리한 답에 줄바꿈과 색을 넣는다. 게임 이름은 하늘색, 가격은 노란색, 주소는 회색이다.
+
+    평가는 긍정적이면 초록색, 복합적이면 어두운 노란색, 부정적이면 빨간색이다.
+    """
     limit = min(shutil.get_terminal_size().columns - 1, 90)
     result: list[str] = []
     after_name = False
@@ -57,6 +61,10 @@ def show(text: str) -> str:
             color = DIM
         elif after_name and re.search(r"\d원|무료", line):
             color = PRICE
+        elif review := re.match(r"\s+.*(긍정적|복합적|부정적) \(\d+%", line):
+            color = {"긍정적": GOOD, "복합적": MIXED, "부정적": BAD}[review.group(1)]
+        elif line.strip().startswith("태그:"):
+            color = TAGS
         else:
             color = ""
         result += [paint(part, color) if color else part for part in wrap(line, limit)]

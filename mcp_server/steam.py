@@ -156,6 +156,15 @@ def search_name(name: str) -> list[Game]:
     return fetch_games(f"name:{name.casefold()}", "IStoreQueryService/SearchSuggestions", body, PRICE_SECONDS)
 
 
+def games_by_id(appids: list[int]) -> list[Game]:
+    """게임 번호로 지금 가격과 정보를 한꺼번에 찾는다."""
+    if not appids:
+        return []
+    key = "games:" + ",".join(str(appid) for appid in sorted(appids))
+    body = {"ids": [{"appid": appid} for appid in appids]}
+    return fetch_games(key, "IStoreBrowseService/GetItems", body, PRICE_SECONDS)
+
+
 def game_tags(appids: list[int]) -> list[dict[int, float]]:
     """게임 번호로 장르를 찾는다. 취향을 계산할 때 쓴다."""
     found = []
@@ -163,9 +172,7 @@ def game_tags(appids: list[int]) -> list[dict[int, float]]:
         key = f"tags:{appid}"
         tags = read_cache(key)
         if tags is None:
-            games = fetch_games(
-                f"game:{appid}", "IStoreBrowseService/GetItems", {"ids": [{"appid": appid}]}, PRICE_SECONDS
-            )
+            games = games_by_id([appid])
             tags = games[0].tags if games else {}
             if tags:
                 write_cache(key, tags, time.time() + NAME_SECONDS)

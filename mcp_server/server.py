@@ -4,7 +4,7 @@ import re
 import sqlite3
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
 from typing import Literal
@@ -40,6 +40,8 @@ def connect() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS preferences"
         " (kind TEXT, id INTEGER, name TEXT, PRIMARY KEY (kind, id))"
     )
+    # 찜한 게임. price는 찜할 때의 가격이고, 그 뒤로 내렸는지 비교할 때 쓴다
+    conn.execute("CREATE TABLE IF NOT EXISTS wishlist (appid INTEGER PRIMARY KEY, name TEXT, price INTEGER, added TEXT)")
     # 예전에 장르로 저장한 '멀티플레이어' 같은 것을 인원 조건으로 옮긴다
     for tag, mode in PLAYER_TAGS.items():
         with conn:
@@ -84,8 +86,26 @@ def find_tag(word: str) -> tuple[int, str] | str:
     return f"'{word}' 장르가 스팀에 없음.{hint}"
 
 
+ROMAN = {"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10, "xi": 11, "xii": 12}
+
+
+def numbers(name: str) -> list[int]:
+    """이름에 든 숫자를 꺼낸다. 'Grand Theft Auto VI' → [6]. 시리즈의 다른 편을 같은 게임으로 보지 않으려고 쓴다."""
+    words = re.findall(r"\d+|[a-z]+", name.casefold())
+    return [int(word) if word.isdigit() else ROMAN[word] for word in words if word.isdigit() or word in ROMAN]
+
+
+def appid_in(word: str) -> int | None:
+    """스팀 상점 주소에서 게임 번호를 꺼낸다."""
+    match = re.search(r"/app/(\d+)", word)
+    return int(match.group(1)) if match else None
+
+
 def find_game(word: str) -> steam.Game | str:
-    """게임 이름으로 스팀 게임을 찾는다. 엉뚱한 게임이면 저장하지 않도록 이름이 비슷한지 확인한다."""
+    """이름이나 상점 주소로 스팀 게임을 찾는다. 엉뚱한 게임이면 저장하지 않도록 이름이 비슷한지 확인한다."""
+    if appid := appid_in(word):
+        found = steam.games_by_id([appid])
+        return found[0] if found else f"'{word}' 주소의 게임을 스팀에서 못 찾음."
     key = plain(word)
     games = steam.search_name(word) if key else []
     for game in games:
@@ -93,9 +113,13 @@ def find_game(word: str) -> steam.Game | str:
             return game
     for game in games:
         title = plain(game.name)
-        if title.startswith(key) or SequenceMatcher(None, key, title).ratio() >= 0.8:
+        similar = title.startswith(key) or SequenceMatcher(None, key, title).ratio() >= 0.8
+        if similar and numbers(game.name) == numbers(word):
             return game
-    return f"'{word}' 게임을 스팀에서 못 찾음. 영어 공식 이름으로 다시 시도."
+        if similar and not numbers(word):
+            break  # 'Cyberpunk'처럼 숫자를 빼고 말했으면, 덜 알려진 게임으로 넘어가지 않고 이름을 다시 확인한다
+    hint = f" 비슷한 이름: {', '.join(game.name for game in games[:5])}. 이 중에 같은 게임이 있을 때만" if games else ""
+    return f"'{word}' 게임을 스팀에서 못 찾음.{hint} 스팀의 공식 이름으로 다시 시도."
 
 
 @server.tool()
@@ -108,6 +132,7 @@ def save_preference(
     remove: list[str] | None = None,
 ) -> dict:
     """사용자의 스팀 게임 취향을 저장한다. 좋아하는 게임, 좋아하거나 싫어하는 장르, 예산을 말하면 쓴다.
+    사고 싶거나 나중에 하고 싶은 게임은 취향이 아니므로 wishlist에 넣는다.
 
     "좋아해", "싫어해", "앞으로는"처럼 취향을 직접 말했을 때만 쓴다. "농장 게임 추천해 줘", "만 원 이하로 찾아 줘"는
     이번에만 찾는 조건이므로 저장하지 않고 find_games에만 넣는다.
@@ -240,6 +265,7 @@ def find_games(
     conn = connect()
     preferences = read_preferences(conn)
     rows = conn.execute("SELECT kind, id FROM preferences").fetchall()
+    wished = {appid for (appid,) in conn.execute("SELECT appid FROM wishlist")}
     conn.close()
 
     liked_games = [id_ for saved, id_ in rows if saved == "liked_game"]
@@ -295,7 +321,7 @@ def find_games(
     result = {
         "저장된 취향": preferences,
         "이번에 쓴 조건": {"인원": PLAYERS.get(players, "상관없음"), "최대 예산(원)": budget},
-        "게임": [describe(game, profile, names) for game in picks[max(0, skip) :][: max(1, min(count, 20))]],
+        "게임": [describe(game, profile, names, wished) for game in picks[max(0, skip) :][: max(1, min(count, 20))]],
         "조건에 맞는 게임 수": len(picks),
     }
     if not profile:
@@ -308,12 +334,84 @@ def find_games(
     return result
 
 
-def describe(game: steam.Game, profile: dict[int, float], names: dict[int, str]) -> dict:
+@server.tool()
+def wishlist(add: list[str] | None = None, remove: list[str] | None = None) -> dict:
+    """사고 싶은 게임을 찜하거나 빼고, 찜한 게임의 지금 가격과 할인을 보여 준다.
+
+    "찜해 줘", "나중에 살래", "찜 목록 보여 줘", "찜한 게임 할인해?"라고 하면 쓴다.
+    목록만 볼 때는 아무것도 넣지 않는다. 찜을 원한다고 직접 말한 게임만 넣고, 추천한 게임을 마음대로 찜하지 않는다.
+    add, remove: 앞에서 추천한 게임이면 상점 주소를 넣는다. 예: "https://store.steampowered.com/app/620"
+        주소를 모르면 스팀의 공식 이름을 넣는다. 대부분 영어다. 예: 스타듀밸리 → "Stardew Valley"
+    결과의 "찜 목록"은 할인율이 높은 순서다. "처리 못 함"에 내용이 있으면 이름을 바꿔 한 번 더 시도하고, 그래도 안 되면 알린다.
+    """
+    failed: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+
+    # 1. 넣을 게임을 스팀에서 찾는다
+    found: list[steam.Game] = []
+    try:
+        for word in add or []:
+            game = find_game(word)
+            if isinstance(game, str):
+                failed.append(game)
+            else:
+                found.append(game)
+    except steam.SteamError as error:
+        return {"오류": str(error), "안내": "찜 목록을 바꾸지 않음. 잠시 뒤 다시 시도."}
+
+    # 2. 찜 목록에 넣고 뺀다
+    conn = connect()
+    with conn:
+        for word in remove or []:
+            saved = conn.execute("SELECT appid, name FROM wishlist").fetchall()
+            matched = [(appid, name) for appid, name in saved if appid == appid_in(word) or plain(name) == plain(word)]
+            conn.executemany("DELETE FROM wishlist WHERE appid = ?", [(appid,) for appid, _ in matched])
+            removed += [name for _, name in matched]
+            if not matched:
+                failed.append(f"'{word}'은(는) 찜 목록에 없어서 빼지 못함.")
+        for game in found:
+            # 이미 찜한 게임이면 처음 찜할 때의 가격을 그대로 둔다
+            row = (game.appid, game.name, 0 if game.free else game.price, date.today().isoformat())
+            if conn.execute("INSERT OR IGNORE INTO wishlist VALUES (?, ?, ?, ?)", row).rowcount:
+                added.append(game.name)
+            else:
+                failed.append(f"'{game.name}'은(는) 이미 찜한 게임.")
+    saved = conn.execute("SELECT appid, name, price, added FROM wishlist ORDER BY rowid").fetchall()
+    conn.close()
+    result: dict = {"새로 찜함": added, "찜에서 뺌": removed, "처리 못 함": failed}
+
+    # 3. 찜한 게임의 지금 가격을 찾아서 할인율이 높은 순서로 보여 준다
+    try:
+        now = {game.appid: game for game in steam.games_by_id([appid for appid, *_ in saved])}
+        tags = steam.tag_names()
+    except steam.SteamError as error:
+        names = [name for _, name, *_ in saved]
+        return {**result, "찜 목록": names, "오류": f"{error}. 목록은 저장되어 있지만 지금 가격은 알 수 없음."}
+    saved.sort(key=lambda row: now[row[0]].discount if row[0] in now else 0, reverse=True)
+    games = []
+    for appid, name, price, day in saved:
+        info = describe(now[appid], {}, tags) if appid in now else {"이름": name, "가격(원)": "스팀에서 정보를 못 찾음"}
+        info["찜한 날"] = day
+        if price is not None:
+            info["찜할 때 가격(원)"] = price or "무료"
+        games.append(info)
+    result["할인 중인 게임 수"] = sum("할인율(%)" in info for info in games)
+    result["찜 목록"] = games
+    return result
+
+
+def describe(
+    game: steam.Game, profile: dict[int, float], names: dict[int, str], wished: set[int] = frozenset()
+) -> dict:
     """게임 정보를 AI가 읽기 쉬운 모양으로 바꾼다."""
+    # 대표적인 태그 5개. 멀티플레이어 같은 태그는 틀릴 수 있어서 빼고, 공식 정보인 '인원'으로 보여 준다
+    top_tags = [tag for tag in sorted(game.tags, key=game.tags.get, reverse=True) if tag not in PLAYER_TAGS]
     info = {
         "이름": game.name,
-        "가격(원)": "무료" if game.free else game.price,
-        "평가": f"{game.review_label} ({game.positive}%, {game.reviews:,}개)",
+        "가격(원)": "무료" if game.free else game.price or "아직 안 팜(출시 전이거나 판매 중지)",
+        "평가": f"{game.review_label} ({game.positive}%, 리뷰 {game.reviews:,}개)",
+        "태그": [names[tag] for tag in top_tags if tag in names][:5],
         "인원": [name for mode, name in PLAYERS.items() if (2 in game.players if mode == "single" else plays(game, mode))],
         "한국어 지원": game.korean,
         "주소": f"https://store.steampowered.com/app/{game.appid}",
@@ -323,6 +421,8 @@ def describe(game: steam.Game, profile: dict[int, float], names: dict[int, str])
         info["할인율(%)"] = game.discount
         if game.discount_end:
             info["할인 종료"] = datetime.fromtimestamp(game.discount_end).strftime("%Y-%m-%d %H:%M")
+    if game.appid in wished:
+        info["찜한 게임"] = True
     if profile:
         shared = sorted(set(game.tags) & set(profile), key=lambda tag: profile[tag] * game.tags[tag], reverse=True)
         info["취향 일치도(%)"] = match_rate(game, profile)
